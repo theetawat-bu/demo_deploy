@@ -1,0 +1,171 @@
+# .github/workflows/ci-cd.yml
+# GitHub Actions CI/CD Pipeline
+# Trigger: push ไปที่ main หรือ develop branch, และ Pull Request
+
+name: CI/CD Pipeline
+
+# กำหนดว่า workflow นี้จะ trigger เมื่อไหร่
+on:
+  push:
+    branches:
+      - main # production branch
+      - develop # staging/dev branch
+  pull_request:
+    branches:
+      - main
+      - develop
+
+# กำหนด environment variables ระดับ global
+env:
+  # ชื่อ Docker image (ควร lowercase)
+  IMAGE_NAME: demo-docker-api
+  # Registry ใช้ GitHub Container Registry (ghcr.io)
+  REGISTRY: ghcr.io
+
+# jobs คือ งานที่จะรัน (สามารถรัน parallel กันได้)
+jobs:
+  # ============================================================
+  # Job 1: CI - Test & Lint
+  # ============================================================
+  test:
+    name: Test & Lint
+    runs-on: ubuntu-latest # ใช้ GitHub-hosted runner (Ubuntu)
+
+    strategy:
+      matrix:
+        # test บน Node.js หลาย version เพื่อความมั่นใจ
+        node-version: [18.x, 20.x]
+
+    steps:
+      # 1. checkout source code จาก repository
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. ติดตั้ง Node.js version ตาม matrix
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          # cache npm dependencies → ทำให้ workflow เร็วขึ้น
+          cache: "npm"
+
+      # 3. ติดตั้ง dependencies (ใช้ npm ci เพราะ reproducible, ไม่แก้ package-lock.json)
+      - name: Install dependencies
+        run: npm ci
+
+      # 4. ตรวจ code style ด้วย ESLint
+      - name: Run ESLint
+        run: npm run lint
+
+      # 5. compile TypeScript เพื่อตรวจว่า type error ไหม
+      - name: TypeScript type check
+        run: npm run build
+
+      # 6. รัน unit/integration tests พร้อม coverage report
+      - name: Run tests with coverage
+        run: npm test
+
+      # 7. upload coverage report ไปที่ Codecov (optional)
+      # - name: Upload coverage to Codecov
+      #   uses: codecov/codecov-action@v3
+
+  # ============================================================
+  # Job 2: Build & Push Docker Image
+  # รันหลังจาก test ผ่าน และเฉพาะบน main/develop branch
+  # ============================================================
+  build-and-push:
+    name: Build & Push Docker Image
+    runs-on: ubuntu-latest
+    # ต้องรอ test job ผ่านก่อน
+    needs: test
+    # รันเฉพาะตอน push (ไม่รันตอน PR เพื่อป้องกัน untrusted code access secrets)
+    if: github.event_name == 'push'
+
+    # กำหนด permissions สำหรับ GITHUB_TOKEN
+    permissions:
+      contents: read
+      packages: write # อนุญาตให้ push ไปที่ GitHub Container Registry
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Login เข้า GitHub Container Registry
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }} # GitHub username ที่ trigger workflow
+          password: ${{ secrets.GITHUB_TOKEN }} # Token อัตโนมัติจาก GitHub
+
+      # สร้าง metadata สำหรับ Docker image tags และ labels
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # tag ด้วยชื่อ branch (เช่น main, develop)
+            type=ref,event=branch
+            # tag ด้วย git commit SHA แบบสั้น (เช่น sha-abc1234)
+            type=sha,prefix=sha-,format=short
+            # ถ้า push ไปที่ main ให้ tag ด้วย "latest" ด้วย
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+
+      # Setup Docker Buildx (รองรับ multi-platform build และ caching)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Build และ Push Docker image
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true # push ขึ้น registry จริง
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # cache layers จาก GitHub Actions cache → build เร็วขึ้น
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ============================================================
+  # Job 3: Deploy (ตัวอย่าง - ต้องปรับตาม infrastructure จริง)
+  # ============================================================
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    # Deploy เฉพาะตอน push ไปที่ main branch
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    # ใช้ environment "production" เพื่อ require manual approval (optional)
+    environment:
+      name: production
+      url: https://your-production-url.com # เปลี่ยนเป็น URL จริง
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ตัวอย่าง Deploy ด้วย SSH ไปยัง remote server
+      # ต้องตั้งค่า secrets: SERVER_HOST, SERVER_USER, SERVER_SSH_KEY
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          script: |
+            # pull image ใหม่ล่าสุด
+            docker pull ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:latest
+            # หยุด container เดิม
+            docker stop demo-docker-api || true
+            docker rm demo-docker-api || true
+            # รัน container ใหม่
+            docker run -d \
+              --name demo-docker-api \
+              --restart unless-stopped \
+              -p 3000:3000 \
+              -e NODE_ENV=production \
+              ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}:latest
+            echo "Deployed successfully!"

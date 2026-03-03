@@ -1,0 +1,60 @@
+# docker-compose.yml
+# ใช้สำหรับ local development และ testing
+# สั่งรัน: docker compose up -d
+
+version: "3.9"
+
+services:
+  # ---- API Service ----
+  api:
+    # build จาก Dockerfile ใน directory ปัจจุบัน
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production # ใช้ production stage
+
+    # ตั้งชื่อ container
+    container_name: demo-docker-api
+
+    # map port: host:container
+    # เข้าได้ที่ http://localhost:3000
+    ports:
+      - "3000:3000"
+
+    # environment variables ส่งเข้า container
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+
+    # restart policy: ถ้า container crash ให้ restart ใหม่
+    # "unless-stopped" = restart เสมอ ยกเว้น user stop เอง
+    restart: unless-stopped
+
+    # health check ระดับ compose (ซ้ำกับ Dockerfile แต่ทำให้ชัดเจน)
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://localhost:3000/health",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+    # จำกัด resource เพื่อป้องกัน container กิน memory/cpu ทั้งหมด
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+
+# networks แบบ default จะถูกสร้างอัตโนมัติ
+# ถ้ามีหลาย service ควรกำหนด network ชัดเจน
+networks:
+  default:
+    name: demo-docker-network

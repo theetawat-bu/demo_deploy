@@ -1,0 +1,184 @@
+# .gitlab-ci.yml
+# GitLab CI/CD Pipeline Configuration
+# GitLab ใช้ไฟล์นี้อัตโนมัติถ้าอยู่ที่ root ของ repository
+
+# กำหนด stages (ลำดับการทำงาน)
+# แต่ละ stage รอให้ stage ก่อนหน้าสำเร็จก่อน
+stages:
+  - test # รัน lint + tests
+  - build # build Docker image
+  - deploy # deploy ไปยัง server
+
+# ตัวแปร global ใช้ได้ในทุก job
+variables:
+  # ชื่อ image สำหรับ GitLab Container Registry
+  # CI_REGISTRY_IMAGE = URL ของ registry ที่ GitLab สร้างให้อัตโนมัติ
+  IMAGE_TAG: $CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA
+  IMAGE_LATEST: $CI_REGISTRY_IMAGE:latest
+  # บอก Docker CLI ไม่ต้องถาม TLS (ใช้ใน Docker-in-Docker)
+  DOCKER_TLS_CERTDIR: "/certs"
+
+# ============================================================
+# Template: .node-template
+# ใช้ YAML anchor (&) เพื่อ reuse configuration ไม่ต้องเขียนซ้ำ
+# ============================================================
+.node-template: &node-template
+  image: node:20-alpine # Docker image ที่ใช้รัน job นี้
+  cache:
+    key:
+      files:
+        - package-lock.json # cache key เปลี่ยนเมื่อ package-lock.json เปลี่ยน
+    paths:
+      - node_modules/ # cache node_modules ข้าม pipeline
+    policy: pull-push # download cache ตอนต้น, upload ตอนท้าย
+  before_script:
+    - npm ci # ติดตั้ง dependencies ก่อนทุก job
+
+# ============================================================
+# Stage: test
+# ============================================================
+
+# Job: lint - ตรวจ code style
+lint:
+  <<: *node-template # ใช้ template ที่กำหนดข้างบน
+  stage: test
+  script:
+    - npm run lint
+  # รันทุก branch ทุก MR
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: "$CI_COMMIT_BRANCH"
+
+# Job: test - รัน unit/integration tests
+test:
+  <<: *node-template
+  stage: test
+  script:
+    - npm run build # ตรวจ TypeScript type errors
+    - npm test # รัน Jest tests
+  # เก็บ coverage artifacts ไว้ 7 วัน
+  artifacts:
+    when: always # เก็บแม้ job fail
+    reports:
+      junit: coverage/junit.xml # GitLab อ่าน test results
+    paths:
+      - coverage/
+    expire_in: 7 days
+  # ดึง coverage % จาก output เพื่อแสดงใน MR badge
+  coverage: '/Statements\s*:\s*(\d+\.?\d*)%/'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: "$CI_COMMIT_BRANCH"
+
+# ============================================================
+# Stage: build
+# ============================================================
+
+# Job: docker-build - build และ push Docker image
+docker-build:
+  stage: build
+  # Docker-in-Docker: รัน Docker ภายใน Docker container
+  # จำเป็นต้องใช้เมื่อต้องการ build Docker image ใน CI
+  image: docker:24
+  services:
+    - docker:24-dind # Docker daemon (dind = Docker in Docker)
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    # Login เข้า GitLab Container Registry
+    # CI_REGISTRY, CI_REGISTRY_USER, CI_REGISTRY_PASSWORD = ตัวแปรอัตโนมัติจาก GitLab
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    # Build image พร้อม tag commit SHA และ latest
+    - docker build -t $IMAGE_TAG -t $IMAGE_LATEST .
+    # Push ทั้ง 2 tags
+    - docker push $IMAGE_TAG
+    - docker push $IMAGE_LATEST
+  # รันเฉพาะ main และ develop branch (ไม่รัน MR เพราะ push registry)
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  needs:
+    - test # รอให้ test ผ่านก่อน
+
+# ============================================================
+# Stage: deploy
+# ============================================================
+
+# Job: deploy-production - deploy ไปยัง production server
+deploy-production:
+  stage: deploy
+  # ใช้ image เล็กๆ ที่มี SSH client
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache openssh-client
+    # ตั้งค่า SSH key จาก GitLab CI/CD Variable (Settings > CI/CD > Variables)
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - ssh-keyscan $DEPLOY_HOST >> ~/.ssh/known_hosts
+    - chmod 644 ~/.ssh/known_hosts
+  script:
+    # SSH เข้า server แล้วรัน commands
+    - |
+      ssh $DEPLOY_USER@$DEPLOY_HOST << 'EOF'
+        docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+        docker pull $IMAGE_LATEST
+        docker stop demo-api || true
+        docker rm demo-api || true
+        docker run -d \
+          --name demo-api \
+          --restart unless-stopped \
+          -p 3000:3000 \
+          -e NODE_ENV=production \
+          $IMAGE_LATEST
+        echo "Production deployed!"
+      EOF
+  # รันเฉพาะ main branch
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  # กำหนดเป็น manual job (ต้องกดปุ่มเองใน GitLab UI)
+  # เหตุผล: ป้องกัน deploy production โดยไม่ได้ตั้งใจ
+  when: manual
+  environment:
+    name: production
+    url: https://your-production-url.com # เปลี่ยนเป็น URL จริง
+  needs:
+    - docker-build
+
+# Job: deploy-staging - deploy ไปยัง staging อัตโนมัติ
+deploy-staging:
+  stage: deploy
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - ssh-keyscan $DEPLOY_HOST >> ~/.ssh/known_hosts
+  script:
+    - |
+      ssh $DEPLOY_USER@$DEPLOY_HOST << 'EOF'
+        docker pull $IMAGE_TAG
+        docker stop demo-api-staging || true
+        docker rm demo-api-staging || true
+        docker run -d \
+          --name demo-api-staging \
+          --restart unless-stopped \
+          -p 3001:3000 \
+          -e NODE_ENV=staging \
+          $IMAGE_TAG
+        echo "Staging deployed!"
+      EOF
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+  # staging deploy อัตโนมัติ (ไม่ต้องกดปุ่ม)
+  when: on_success
+  environment:
+    name: staging
+    url: https://staging.your-url.com
+  needs:
+    - docker-build

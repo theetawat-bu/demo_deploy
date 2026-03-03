@@ -1,0 +1,19 @@
+# .dockerignore
+# บอก Docker ว่าไม่ต้อง copy files เหล่านี้เข้า build context
+# เหตุผล: ลดขนาด build context → build เร็วขึ้น และ image เล็กลง
+
+node_modules       # ติดตั้งใหม่ใน container อยู่แล้ว
+dist               # compile ใหม่ใน container อยู่แล้ว
+.git               # git history ไม่จำเป็นใน image
+.gitignore
+*.md               # documentation ไม่จำเป็นใน runtime image
+coverage           # test coverage reports
+.github
+.gitlab-ci.yml
+*.log
+.env               # ห้าม copy .env เข้า image เด็ดขาด (secret leak!)
+.env.*
+*.test.ts
+__tests__
+jest.config.js
+.eslintrc.json
